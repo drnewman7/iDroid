@@ -61,6 +61,15 @@ jobs:
           key: gpu2-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
           restore-keys: gpu2-
 
+      # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
+      # libadrenotools: kept, and not built again where neither the pins, the shim nor what writes
+      # its notices changed.
+      - uses: actions/cache@v6
+        id: driver
+        with:
+          path: build/gpu/driver
+          key: driver-${{ hashFiles('scripts/gpu-sources.sh', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
+
       # The Metal bundle is built from the same sources and this tree's gpu/bundle alone, with
       # the Xcode this file names: kept whole, and not built where nothing of that changed.
       - uses: actions/cache@v6
@@ -91,124 +100,6 @@ jobs:
           rustup toolchain install   # the one its rust-toolchain.toml names
           rustup target add aarch64-linux-android
 
-      # iDroid fork change: the GPU library refuses a phone whose Vulkan driver lacks
-      # VK_EXT_calibrated_timestamps (the Adreno 735 of a Snapdragon 8s Gen 3, for one). Made
-      # optional here: only the GPU's times on the host clock use it. Edits the working copy
-      # after gpu-sources.sh made it, and fails the build if a place to edit is not found.
-      - name: Optional GPU clock (no VK_EXT_calibrated_timestamps)
-        run: |
-          python3 - <<'PY'
-          import sys
-          root = "work/src/metal2vulkan/crates/metal2vulkan-runtime/src/"
-          done = []
-          def sub(path, old, new):
-              s = open(root + path).read()
-              if new in s:
-                  done.append(("already", path))
-                  return
-              assert s.count(old) == 1, (path, old[:70], s.count(old))
-              open(root + path, "w").write(s.replace(old, new))
-              done.append(("edited", path))
-
-          sub("floor.rs",
-          """/// The device extensions the runtime requires and device creation enables: presenting, null
-          /// descriptors and image reads out of range answered by the device, the GPU's clock read with
-          /// the host's, for GPU times on the host clock ([`host_time`](crate::host_time)), and lines drawn
-          /// by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
-          pub const DEVICE_EXTENSIONS: &[&CStr] = &[
-              ash::khr::swapchain::NAME,
-              ash::ext::robustness2::NAME,
-              ash::ext::calibrated_timestamps::NAME,
-              ash::ext::line_rasterization::NAME,
-          ];
-          """,
-          """/// The device extensions the runtime requires and device creation enables: presenting, null
-          /// descriptors and image reads out of range answered by the device, and lines drawn by
-          /// Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
-          ///
-          /// (iDroid: `VK_EXT_calibrated_timestamps`, the GPU's clock read with the host's, is no longer
-          /// required: Qualcomm's Adreno 735 driver does not list it. It is optional below, and without it
-          /// the completion thread anchors the GPU's clock at the host time of a completion.)
-          pub const DEVICE_EXTENSIONS: &[&CStr] = &[
-              ash::khr::swapchain::NAME,
-              ash::ext::robustness2::NAME,
-              ash::ext::line_rasterization::NAME,
-          ];
-          """)
-          sub("floor.rs",
-          """    ash::ext::extended_dynamic_state::NAME,
-              ash::ext::sample_locations::NAME,
-          ];
-          """,
-          """    ash::ext::extended_dynamic_state::NAME,
-              ash::ext::sample_locations::NAME,
-              ash::ext::calibrated_timestamps::NAME,
-          ];
-          """)
-          sub("floor.rs",
-          """    for domain in TIME_DOMAINS {
-                  if !device.time_domains.contains(&domain) {
-                      missing.push(Missing::TimeDomain(time_domain_name(domain)));
-                  }
-              }
-              let Some((queue_family, _))""",
-          """    // iDroid: the time domains are no longer part of the floor. A device that lists the
-              // extension but cannot calibrate the two domains fails the calibration call, which the
-              // completion thread treats as no calibration (`times::Calibration::read`).
-              let Some((queue_family, _))""")
-          sub("device.rs",
-          """    /// `VK_EXT_calibrated_timestamps`, the floor's: the GPU's clock read with the host's.
-              pub(crate) calibrated: ash::ext::calibrated_timestamps::Device,""",
-          """    /// `VK_EXT_calibrated_timestamps`, where the device lists it (iDroid: no longer the floor's):
-              /// the GPU's clock read with the host's.
-              pub(crate) calibrated: Option<ash::ext::calibrated_timestamps::Device>,""")
-          sub("device.rs",
-          """        let calibrated = ash::ext::calibrated_timestamps::Device::new(vk_instance, &device);""",
-          """        let calibrated = capabilities
-                      .extensions
-                      .iter()
-                      .any(|&name| name == ash::ext::calibrated_timestamps::NAME)
-                      .then(|| ash::ext::calibrated_timestamps::Device::new(vk_instance, &device));""")
-          sub("times.rs",
-          """    /// Reads the two clocks in one call, or None where the call fails.
-              pub(crate) fn read(core: &Core) -> Option<Calibration> {
-                  let infos = [""",
-          """    /// Reads the two clocks in one call, or None where the call fails or the device does not
-              /// list `VK_EXT_calibrated_timestamps` (iDroid).
-              pub(crate) fn read(core: &Core) -> Option<Calibration> {
-                  let calibrated = core.calibrated.as_ref()?;
-                  let infos = [""")
-          sub("times.rs",
-          """        // SAFETY: the device enables the extension (the floor's), and calibrates both domains.
-                  let read = unsafe { core.calibrated.get_calibrated_timestamps(&infos) };""",
-          """        // SAFETY: the device enables the extension (`calibrated` is Some only where it does); a
-                  // device that cannot calibrate both domains fails the call, which is no calibration.
-                  let read = unsafe { calibrated.get_calibrated_timestamps(&infos) };""")
-          sub("complete.rs",
-          """                calibration = Calibration::read(&core).or(calibration);
-                          calibrated = times::host_time();
-                      }""",
-          """                calibration = Calibration::read(&core).or(calibration);
-                          // iDroid: where the device has no calibrated clocks, the latest end timestamp
-                          // retired is taken as the moment the thread saw it complete (`seen`): late by
-                          // the thread's own latency, and `Calibration::place` moves it earlier where a
-                          // later end would fall past a completion. Re-anchored each period.
-                          if core.calibrated.is_none() {
-                              calibration = stamps
-                                  .iter()
-                                  .flatten()
-                                  .last()
-                                  .map(|&(_, end)| Calibration {
-                                      tick: end,
-                                      host: seen,
-                                  })
-                                  .or(calibration);
-                          }
-                          calibrated = times::host_time();
-                      }""")
-          print("optional GPU clock:", ", ".join(f"{a} {p}" for a, p in done))
-          PY
-
       - name: ikernel
         run: scripts/build.sh
       - name: Speaker driver, IPA installer and DNS bridge (iOS)
@@ -220,6 +111,12 @@ jobs:
         env:
           BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
         run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
+      - name: Turnip and libadrenotools (gpu-host --driver)
+        if: steps.driver.outputs.cache-hit != 'true'
+        run: |
+          brew install meson bison flex glslang
+          python3 -m pip install --user --break-system-packages mako packaging pyyaml
+          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver
 
       - name: Signing key
         env:
